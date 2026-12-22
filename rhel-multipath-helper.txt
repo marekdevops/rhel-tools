@@ -18,9 +18,12 @@ dyski.txt - w każdej linii: <LDEV albo pełny WWID> <alias>
 """
 
 import argparse
+import fnmatch
 import glob
+import grp
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -178,6 +181,54 @@ def emptiness(dev):
     return "empty", "brak sygnatur, pierwszy 1 MiB to same zera"
 
 
+def asm_label(d):
+    """Etykieta z nagłówka Oracle ASM ('' = dysk ASM bez etykiety), None = to nie ASM."""
+    for k in filter(None, [d.dm, *(p[0] for p in d.parts.values())]):
+        try:
+            with open(f"{ROOT}/dev/{k}", "rb") as f:
+                head = f.read(512)
+        except OSError:
+            continue
+        if head[32:40] == b"ORCLDISK":
+            return head[40:64].split(b"\0")[0].decode("ascii", "replace").strip()
+    return None
+
+
+def permission_sources(user, group):
+    """Szuka, co nadaje właściciela dyskom. Zwraca [(plik, linia)]."""
+    names = {user, group}
+    try:
+        names |= {str(pwd.getpwnam(user).pw_uid), str(grp.getgrnam(group).gr_gid)}
+    except KeyError:
+        pass
+    alt = "|".join(map(re.escape, sorted(names)))
+    sets = re.compile(rf'(OWNER|GROUP)\s*:?=\s*"({alt})"')
+    chown = re.compile(rf"\b(chown|chgrp|setfacl)\b.*\b({alt})\b")
+    hits = []
+    for base in ("/etc/udev/rules.d", "/run/udev/rules.d", "/usr/lib/udev/rules.d"):
+        for f in ls(base):
+            for line in read(f"{base}/{f}").replace("\\\n", " ").splitlines():
+                line = " ".join(line.split())
+                if line.startswith("#") or not (sets.search(line) or chown.search(line)):
+                    continue
+                kern = re.search(r'KERNEL\s*==\s*"([^"]*)"', line)
+                # reguły dla innych urządzeń (np. /dev/asm/* z ACFS) nas nie dotyczą
+                if kern and not any(fnmatch.fnmatch(dev, pat) for pat in kern.group(1).split("|")
+                                    for dev in ("dm-1", "dm-10", "dm-100")):
+                    continue
+                hits.append((f"{base}/{f}", line))
+    others = ["/etc/rc.d/rc.local", "/etc/crontab", "/var/spool/cron/root"]
+    others += [f"/etc/systemd/system/{f}" for f in ls("/etc/systemd/system") if f.endswith(".service")]
+    others += [f"/etc/cron.d/{f}" for f in ls("/etc/cron.d")]
+    for f in others:
+        hits += [(f, l.strip()) for l in read(f).splitlines()
+                 if chown.search(l) and not l.lstrip().startswith("#")]
+    for f in ("/etc/sysconfig/oracleasm", "/etc/sysconfig/oracleasm-_dev_oracleasm"):
+        hits += [(f, l.strip()) for l in read(f).splitlines()
+                 if re.match(r"ORACLEASM_(ENABLED|UID|GID|SCANORDER|SCANEXCLUDE)=", l)]
+    return hits
+
+
 def usage(d):
     """Kto używa dysku lub jego partycji: LVM / montowanie / właściciel urządzenia."""
     found = set()
@@ -191,13 +242,8 @@ def usage(d):
                 continue
             uuid = read(f"/sys/block/{h}/dm/uuid")
             found.add("LVM" if uuid.startswith("LVM-") else f"używa go {h}")
-    for k in filter(None, [d.dm, *part_dms]):
-        try:                    # nagłówek dysku Oracle ASM
-            with open(f"{ROOT}/dev/{k}", "rb") as f:
-                if f.read(512)[32:40] == b"ORCLDISK":
-                    found.add("ASM")
-        except OSError:
-            pass
+    if asm_label(d) is not None:
+        found.add("ASM")
     for path in d.paths:        # partycje sdXn użyte z pominięciem multipath
         for sub in ls(f"/sys/block/{path}"):
             if sub.startswith(path) and read(f"/sys/block/{path}/{sub}/dev") in mounts:
@@ -206,8 +252,6 @@ def usage(d):
 
 
 def owner(d):
-    import grp
-    import pwd
     k = d.parts[1][0] if 1 in d.parts else d.dm
     try:
         st = os.stat(f"{ROOT}/dev/{k}")
@@ -461,23 +505,25 @@ def survey(disks, conf, skip):
     conv["owner"] = owners.most_common(1)[0][0]
     if conv["owner"] in ("root:disk", "?"):
         return conv
-    user, group = conv["owner"].split(":")
-    keys = re.compile(r'(OWNER|GROUP)\s*:?=\s*"(%s|%s)"' % (re.escape(user), re.escape(group)))
-    hits = []
-    for base in ("/etc/udev/rules.d", "/run/udev/rules.d", "/usr/lib/udev/rules.d"):
-        for f in ls(base):
-            for line in read(f"{base}/{f}").splitlines():
-                if keys.search(line) and not line.lstrip().startswith("#"):
-                    hits.append((f"{base}/{f}", line.strip()))
     info(f"typowy właściciel urządzeń: {conv['owner']} - nowe partycje muszą mieć taki sam")
-    for f, line in hits[:10]:
-        info(f"reguła udev {f}: {line[:160]}")
-    if len(hits) > 10:
-        info(f"... i {len(hits) - 10} kolejnych reguł")
+    labels = [x for x in map(asm_label, existing) if x is not None]
+    if labels:
+        named = sum(1 for x in labels if x)
+        info(f"dyski ASM: {len(labels)}, z etykietą ASMLib/AFD w nagłówku: {named}")
+        if named:
+            info("dyski są etykietowane, więc nowe też trzeba będzie oetykietować - to krok "
+                 "administratora Oracle")
+    hits = permission_sources(*conv["owner"].split(":"))
+    for f, line in hits[:12]:
+        info(f"uprawnienia? {f}:")
+        print(f"            {line[:200]}")
+    if len(hits) > 12:
+        info(f"... i {len(hits) - 12} kolejnych wpisów")
     if hits:
-        info("sprawdź, czy reguły obejmą nowe aliasy (wzorzec nazwy), czy trzeba je dopisać")
+        info("sprawdź, czy powyższe obejmie nowe aliasy, czy trzeba coś dopisać")
     else:
-        warn("nie znalazłem reguły udev, która nadaje tego właściciela - ustal to przed dodaniem dysków")
+        warn("nie wiem, co nadaje tego właściciela dyskom - ustal to przed dodaniem nowych")
+        info("pliki w /etc/udev/rules.d: " + (", ".join(ls("/etc/udev/rules.d")) or "brak"))
     return conv
 
 
@@ -535,7 +581,7 @@ def classify(ident, alias, err, d, note, dm_names, conf, conv):
             own = owner(d)
             if conv["owner"] and own != conv["owner"]:
                 warn(f"właściciel to {own}, a w pozostałych dyskach {conv['owner']} - brakuje "
-                     "uprawnień (reguła udev), nie oddawaj jeszcze dysku")
+                     "uprawnień, nie oddawaj jeszcze dysku")
             elif conv["owner"]:
                 ok(f"właściciel {own}, jak w pozostałych dyskach")
             return "done", d
