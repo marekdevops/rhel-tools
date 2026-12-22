@@ -438,7 +438,7 @@ def survey(disks, conf, skip):
         stop(f"brak lub pusty {CONF}")
 
     conv = dict(active=active, label=None, start=1, lvm=False, paths=None, use=Counter(),
-                existing=[], drift=[], owner=None)
+                existing=[], drift=[], owner=None, labeled=False)
     labels, starts, types, npaths = Counter(), Counter(), Counter(), Counter()
     existing = conv["existing"] = [d for d in disks.values() if d.dm and d.wwid not in skip]
     owners = Counter()
@@ -510,6 +510,7 @@ def survey(disks, conf, skip):
     if labels:
         named = sum(1 for x in labels if x)
         info(f"dyski ASM: {len(labels)}, z etykietą ASMLib/AFD w nagłówku: {named}")
+        conv["labeled"] = named > 0
         if named:
             info("dyski są etykietowane, więc nowe też trzeba będzie oetykietować - to krok "
                  "administratora Oracle")
@@ -519,7 +520,9 @@ def survey(disks, conf, skip):
         print(f"            {line[:200]}")
     if len(hits) > 12:
         info(f"... i {len(hits) - 12} kolejnych wpisów")
-    if hits:
+    if hits and conv["labeled"] and all("/oracleasm" in f for f, _ in hits):
+        info("uprawnieniami zajmuje się ASMLib po oetykietowaniu dysku - reguł udev nie dopisuj")
+    elif hits:
         info("sprawdź, czy powyższe obejmie nowe aliasy, czy trzeba coś dopisać")
     else:
         warn("nie wiem, co nadaje tego właściciela dyskom - ustal to przed dodaniem nowych")
@@ -579,7 +582,10 @@ def classify(ident, alias, err, d, note, dm_names, conf, conv):
         if d.parts:
             ok(f"partycja widoczna: /dev/mapper/{d.parts[min(d.parts)][1]}")
             own = owner(d)
-            if conv["owner"] and own != conv["owner"]:
+            if conv["labeled"] and own == "root:disk":
+                info(f"właściciel {own} - normalne przed etykietowaniem. Przekaż administratorowi "
+                     f"Oracle: /dev/mapper/{d.parts[min(d.parts)][1]}")
+            elif conv["owner"] and own != conv["owner"]:
                 warn(f"właściciel to {own}, a w pozostałych dyskach {conv['owner']} - brakuje "
                      "uprawnień, nie oddawaj jeszcze dysku")
             elif conv["owner"]:
