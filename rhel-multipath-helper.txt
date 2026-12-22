@@ -7,7 +7,7 @@ zrobione są istniejące dyski i WYPISUJE komendy, które wykonujesz samodzielni
 Po każdym kroku uruchom go ponownie - pokaże następny.
 
 Przykłady (jako root):
-  ./rhel-multipath-helper.py                                   # sam przegląd
+  ./rhel-multipath-helper.py                                   # przegląd + wykrycie nowych dysków
   ./rhel-multipath-helper.py --node 1 -f dyski.txt             # węzeł, który partycjonuje
   ./rhel-multipath-helper.py --node 2 -f dyski.txt             # drugi węzeł (te same LUN-y)
   ./rhel-multipath-helper.py --node 1 00:10:21 dane_01 00:10:22 dane_02
@@ -248,6 +248,8 @@ def usage(d):
         for sub in ls(f"/sys/block/{path}"):
             if sub.startswith(path) and read(f"/sys/block/{path}/{sub}/dev") in mounts:
                 found.add(f"zamontowany przez {sub}")
+            if sub.startswith(path) and ls(f"/sys/block/{path}/{sub}/holders"):
+                found.add(f"używana partycja {sub}")
     return found
 
 
@@ -403,6 +405,50 @@ def resolve(ident, alias, disks, existing):
     if len(found) > 1:
         return "stop", None, "pasuje kilka dysków, podaj pełny WWID: " + ", ".join(d.wwid for d in found)
     return (None, found[0], "") if found else ("scan", None, "dysku nie widać w systemie")
+
+
+def find_new(disks, conf):
+    """Dyski widoczne w systemie, bez wpisu w konfiguracji, bez partycji i nieużywane."""
+    return sorted((d for d in disks.values()
+                   if d.paths and not conf.by_wwid(d.wwid) and not d.parts
+                   and (not d.name or d.name.lower() == d.wwid or re.fullmatch(r"mpath[a-z]+", d.name))
+                   and not usage(d)), key=lambda d: d.wwid)
+
+
+def show_new(new, existing, listed):
+    """Tabela nowych dysków do porównania ze zgłoszeniem. listed = WWID-y z listy użytkownika."""
+    prefix_of = {}
+    for prefix, arr in arrays_by_prefix(existing).items():
+        for a in arr:
+            prefix_of.setdefault(a, set()).add(prefix)
+    section("WYKRYTE NOWE DYSKI (bez wpisu w multipath.conf, nieużywane)")
+    if not new:
+        info("nie widać żadnych nowych dysków")
+        return
+    print(f"  {'NUMER':<9} {'MACIERZ':<10} {'ROZMIAR':>9} {'ŚCIEŻKI':>7}  {'WWID':<34} ZAWARTOŚĆ")
+    lines = []
+    for d in new:
+        prefix = "/".join(sorted(prefix_of.get(d.array, ()))) if d.array else ""
+        num = f"00:{d.ldev}" if d.array else "-"
+        state, why = emptiness(d.dev)
+        print(f"  {num:<9} {(prefix + '_*') if prefix else 'nieznana':<10} {gib(d.size):>9} "
+              f"{len(d.paths):>7}  {d.wwid:<34} {'pusty' if state == 'empty' else 'NIE PUSTY? ' + why}"
+              f"{'' if not listed or d.wwid in listed else '  <- NIE MA NA LIŚCIE'}")
+        if prefix:
+            lines.append(f"{num} {prefix}_???")
+    print()
+    info(f"razem nowych: {len(new)}. Porównaj ze zgłoszeniem: liczbę, numery, macierz i rozmiar")
+    if any(d.array not in prefix_of for d in new):
+        warn("dyski z nieznanej macierzy mogą być lokalne albo z innego systemu - nie ruszaj ich "
+             "bez potwierdzenia")
+    if listed:
+        extra = [d for d in new if d.wwid not in listed]
+        if extra:
+            warn(f"dysków spoza Twojej listy: {len(extra)} - wyjaśnij, czy zgłoszenie jest kompletne")
+    elif lines:
+        print("\n  Szkic dyski.txt - w miejsce ??? wpisz nazwy ze zgłoszenia:\n")
+        for line in lines:
+            print("    " + line)
 
 
 def name_drift(existing, conf):
@@ -747,14 +793,23 @@ def main():
     skip = {d.wwid for i, _ in targets for d in match(i, disks)
             if d.name in aliases or not conf.by_wwid(d.wwid)
             or any(e["alias"] in aliases for e in conf.by_wwid(d.wwid))}
-    conv = survey(disks, conf, skip)
+    new = find_new(disks, conf)
+    conv = survey(disks, conf, skip | {d.wwid for d in new})
     if not targets:
-        print("\nPodaj dyski (np. --node 1 -f dyski.txt), aby dostać propozycję komend. Pomoc: -h")
+        show_new(new, conv["existing"], set())
+        if not new:
+            plan_scan()
+            print("\nPo skanie uruchom skrypt ponownie - pokaże wykryte dyski do porównania.")
+        else:
+            print("\nPo porównaniu: --node 1 -f dyski.txt (druga maszyna: --node 2). Pomoc: -h")
         return
 
     section("NOWE DYSKI")
     groups, rows = {}, []
     picked = [(i, a, *resolve(i, a, disks, conv["existing"])) for i, a in targets]
+    if new:
+        show_new(new, conv["existing"], {p[3].wwid for p in picked if p[3]} or {"-"})
+        section("DYSKI Z LISTY")
     times = Counter(p[3].wwid for p in picked if p[3])
     for ident, alias, err, d, note in picked:
         if d and times[d.wwid] > 1:
