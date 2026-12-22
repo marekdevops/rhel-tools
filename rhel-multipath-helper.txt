@@ -106,6 +106,11 @@ class Disk:
         return int(read(f"/sys/block/{self.kname}/size") or 0) * 512
 
     @property
+    def array(self):
+        """Część WWID wspólna dla wszystkich LUN-ów jednej macierzy Hitachi."""
+        return self.wwid[:-4] if self.wwid.startswith(HITACHI) else None
+
+    @property
     def ldev(self):
         if self.wwid.startswith(HITACHI):
             return f"{self.wwid[-4:-2]}:{self.wwid[-2:]}"
@@ -186,6 +191,13 @@ def usage(d):
                 continue
             uuid = read(f"/sys/block/{h}/dm/uuid")
             found.add("LVM" if uuid.startswith("LVM-") else f"używa go {h}")
+    for k in filter(None, [d.dm, *part_dms]):
+        try:                    # nagłówek dysku Oracle ASM
+            with open(f"{ROOT}/dev/{k}", "rb") as f:
+                if f.read(512)[32:40] == b"ORCLDISK":
+                    found.add("ASM")
+        except OSError:
+            pass
     for path in d.paths:        # partycje sdXn użyte z pominięciem multipath
         for sub in ls(f"/sys/block/{path}"):
             if sub.startswith(path) and read(f"/sys/block/{path}/{sub}/dev") in mounts:
@@ -292,7 +304,8 @@ def parse_targets(args, parser):
             parser.error(f"'{ident}' nie wygląda na LDEV (00:10:21) ani pełny WWID (3600...)")
         if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", alias):
             parser.error(f"niedozwolony alias '{alias}' (litery, cyfry, _ . -)")
-        for key in (ident.lower(), alias):
+        # ten sam LDEV może wystąpić dwa razy (dwie macierze), pełny WWID i alias nie
+        for key in ([alias] if ":" in ident else [ident.lower(), alias]):
             if key in seen:
                 parser.error(f"'{key}' podano dwa razy")
             seen.add(key)
@@ -305,6 +318,59 @@ def match(ident, disks):
         return [disks[ident]] if ident in disks else []
     tail = "".join(ident.split(":")[-2:])
     return [d for w, d in disks.items() if w.startswith(HITACHI) and w.endswith(tail)]
+
+
+def arrays_by_prefix(disks):
+    """{przedrostek aliasu (do pierwszego '_'): Counter(macierz)} z istniejących dysków."""
+    res = {}
+    for d in disks:
+        if d.array and d.name and "_" in d.name:
+            res.setdefault(d.name.split("_")[0], Counter())[d.array] += 1
+    return res
+
+
+def resolve(ident, alias, disks, existing):
+    """Dopasowuje dysk z uwzględnieniem macierzy. Zwraca (stan błędu|None, Disk|None, opis)."""
+    found = match(ident, disks)
+    prefix = alias.split("_")[0]
+    known = {d.array for d in existing if d.array}
+    expected = set(arrays_by_prefix(existing).get(prefix, ())) if "_" in alias else set()
+    if ":" not in ident:
+        if not found:
+            return "scan", None, "dysku nie widać w systemie"
+        if len(expected) == 1 and found[0].array not in expected:
+            return "stop", None, (f"ten WWID jest z innej macierzy niż pozostałe dyski '{prefix}_*' "
+                                  f"({min(expected)}....) - sprawdź, czy nie zamieniono aliasów")
+        return None, found[0], ""
+    if len(expected) != 1 and len(known) == 1:
+        expected = known
+    if known and len(expected) != 1:
+        return "stop", None, (f"LDEV-y powtarzają się na {len(known)} macierzach, a z przedrostka "
+                              f"'{prefix}' nie da się ustalić, o którą chodzi - podaj pełny WWID")
+    if expected:
+        good = [d for d in found if d.array in expected]
+        if not good:
+            note = "dysku nie widać w systemie"
+            if found:
+                note += (f" (LDEV {ident} jest widoczny, ale z INNEJ macierzy: {found[0].wwid}; "
+                         f"dyski '{prefix}_*' są z {min(expected)}....)")
+            return "scan", None, note
+        return None, good[0], ""
+    if len(found) > 1:
+        return "stop", None, "pasuje kilka dysków, podaj pełny WWID: " + ", ".join(d.wwid for d in found)
+    return (None, found[0], "") if found else ("scan", None, "dysku nie widać w systemie")
+
+
+def name_drift(existing, conf):
+    """Dyski, których nazwę zmieniłoby samo przeładowanie multipathd."""
+    res = []
+    for d in existing:
+        want = [e["alias"] for e in conf.by_wwid(d.wwid) if e["alias"]]
+        if want and want[-1] != d.name:
+            res.append(f"{d.name}: w konfiguracji ma alias '{want[-1]}'")
+        elif not want and d.name.lower() != d.wwid and not re.fullmatch(r"mpath[a-z]+", d.name):
+            res.append(f"{d.name}: brak aliasu w konfiguracji")
+    return res
 
 
 # ── Przegląd i konwencja ──────────────────────────────────────────────────────
@@ -327,9 +393,11 @@ def survey(disks, conf, skip):
     else:
         stop(f"brak lub pusty {CONF}")
 
-    conv = dict(active=active, label=None, start=1, lvm=False, paths=None, use=Counter())
+    conv = dict(active=active, label=None, start=1, lvm=False, paths=None, use=Counter(),
+                existing=[], drift=[], owner=None)
     labels, starts, types, npaths = Counter(), Counter(), Counter(), Counter()
-    existing = [d for d in disks.values() if d.dm and d.wwid not in skip]
+    existing = conv["existing"] = [d for d in disks.values() if d.dm and d.wwid not in skip]
+    owners = Counter()
     if not existing:
         warn("brak innych dysków multipath - nie ma wzorca do skopiowania")
         return conv
@@ -342,6 +410,7 @@ def survey(disks, conf, skip):
         parts = (t or {}).get("partitions", [])
         use = usage(d)
         own = owner(d)
+        owners[own] += 1
         npaths[len(d.paths)] += 1
         conv["use"].update(use)
         if own not in ("root:disk", "?"):
@@ -357,6 +426,18 @@ def survey(disks, conf, skip):
 
     print()
     info("LDEV to końcówka WWID; porównaj kilka znanych dysków z listą od zespołu macierzy")
+    for prefix, arr in sorted(arrays_by_prefix(existing).items()):
+        info(f"aliasy '{prefix}_*': " + ", ".join(f"macierz {a}.... ({n} dysków)" for a, n in arr.items()))
+        if len(arr) > 1:
+            warn(f"przedrostek '{prefix}' występuje na kilku macierzach")
+    if len({d.array for d in existing if d.array}) > 1:
+        info("kilka macierzy: ten sam LDEV może istnieć na każdej, więc dysk dobieram też po "
+             "przedrostku aliasu")
+    conv["drift"] = name_drift(existing, conf)
+    if conv["drift"]:
+        stop("przeładowanie multipathd ZMIENIŁOBY nazwy działających dysków:")
+        for line in conv["drift"]:
+            print(f"            {line}")
     conv["paths"] = npaths.most_common(1)[0][0]
     info(f"typowa liczba ścieżek: {conv['paths']}")
     info(f"dyski z dokładnie 1 partycją: {single} z {len(existing)}")
@@ -370,43 +451,51 @@ def survey(disks, conf, skip):
         else:
             warn(f"istniejące partycje startują od bajtu {start} (brak wyrównania); proponuję 1MiB")
         info(f"wzorzec partycji: tablica {conv['label']}, start {conv['start']}MiB, "
-             f"typ {'Linux LVM' if conv['lvm'] else ptype}")
+             f"typ {'Linux LVM' if conv['lvm'] else 'zwykły Linux' if ptype in LINUX_TYPES else ptype}")
         if len(labels) > 1 or len(starts) > 1 or len(types) > 1:
             warn("istniejące dyski NIE są jednolite - użyto najczęstszego wariantu, sprawdź tabelę")
         if not conv["lvm"] and ptype not in LINUX_TYPES:
             warn(f"nietypowy typ partycji {ptype} - proponowana komenda utworzy zwykły typ Linux")
 
-    # Reguły udev odwołujące się do nazw/WWID (np. uprawnienia Oracle ASM)
-    keys = re.compile(r"DM_NAME|DM_UUID|mpath|ID_SERIAL")
-    for f in ls("/etc/udev/rules.d"):
-        for line in read(f"/etc/udev/rules.d/{f}").splitlines():
-            if keys.search(line) and not line.lstrip().startswith("#"):
-                warn(f"reguła udev {f}: {line.strip()[:140]}")
-                conv["udev"] = True
-    if conv.get("udev"):
-        info("sprawdź, czy nowe aliasy też mają być objęte tymi regułami")
+    # Skąd biorą się uprawnienia (np. Oracle ASM)? Nowe dyski muszą dostać takie same.
+    conv["owner"] = owners.most_common(1)[0][0]
+    if conv["owner"] in ("root:disk", "?"):
+        return conv
+    user, group = conv["owner"].split(":")
+    keys = re.compile(r'(OWNER|GROUP)\s*:?=\s*"(%s|%s)"' % (re.escape(user), re.escape(group)))
+    hits = []
+    for base in ("/etc/udev/rules.d", "/run/udev/rules.d", "/usr/lib/udev/rules.d"):
+        for f in ls(base):
+            for line in read(f"{base}/{f}").splitlines():
+                if keys.search(line) and not line.lstrip().startswith("#"):
+                    hits.append((f"{base}/{f}", line.strip()))
+    info(f"typowy właściciel urządzeń: {conv['owner']} - nowe partycje muszą mieć taki sam")
+    for f, line in hits[:10]:
+        info(f"reguła udev {f}: {line[:160]}")
+    if len(hits) > 10:
+        info(f"... i {len(hits) - 10} kolejnych reguł")
+    if hits:
+        info("sprawdź, czy reguły obejmą nowe aliasy (wzorzec nazwy), czy trzeba je dopisać")
+    else:
+        warn("nie znalazłem reguły udev, która nadaje tego właściciela - ustal to przed dodaniem dysków")
     return conv
 
 
 # ── Analiza nowych dysków ─────────────────────────────────────────────────────
 
-def classify(ident, alias, disks, dm_names, conf):
+def classify(ident, alias, err, d, note, dm_names, conf, conv):
     """Zwraca (stan, Disk|None). Stany: stop, scan, conf, reload, part, probe, done."""
     print(f"\n  {col('1', alias)}  ({ident})")
-    found = match(ident, disks)
-    if not found:
-        info("dysku nie widać w systemie")
-        if ":" in ident and disks and not any(w.startswith(HITACHI) for w in disks):
-            warn("nie ma tu żadnego dysku Hitachi/HPE XP, a tylko dla nich umiem przełożyć LDEV "
-                 "na WWID; jeśli to inna macierz, podaj pełny WWID zamiast LDEV")
-        return "scan", None
-    if len(found) > 1:
-        stop("pasuje kilka dysków (różne macierze?) - podaj pełny WWID zamiast LDEV:")
-        for d in found:
-            print(f"            {d.wwid}  {gib(d.size)}  {d.name or ','.join(d.paths)}")
+    if err == "stop":
+        stop(note)
         return "stop", None
+    if err == "scan":
+        info(note)
+        if ":" in ident and not conv["existing"]:
+            warn("brak wzorca: LDEV umiem przełożyć na WWID tylko dla macierzy Hitachi/HPE XP; "
+                 "przy innej macierzy podaj pełny WWID")
+        return "scan", None
 
-    d = found[0]
     print(f"          WWID    {d.wwid}\n          rozmiar {gib(d.size)}   "
           f"ścieżki {len(d.paths)} ({' '.join(d.paths)})   mapa: {d.name or 'brak'}")
 
@@ -443,6 +532,12 @@ def classify(ident, alias, disks, dm_names, conf):
             warn(f"partycja nie zajmuje całego dysku (wolne na końcu: {gib(d.size - end)})")
         if d.parts:
             ok(f"partycja widoczna: /dev/mapper/{d.parts[min(d.parts)][1]}")
+            own = owner(d)
+            if conv["owner"] and own != conv["owner"]:
+                warn(f"właściciel to {own}, a w pozostałych dyskach {conv['owner']} - brakuje "
+                     "uprawnień (reguła udev), nie oddawaj jeszcze dysku")
+            elif conv["owner"]:
+                ok(f"właściciel {own}, jak w pozostałych dyskach")
             return "done", d
         info("partycja jest na dysku, ale system jeszcze jej nie widzi")
         return "probe", d
@@ -518,11 +613,15 @@ def plan_conf(todo, conf, disks):
     return True
 
 
-def plan_reload(todo, active):
+def plan_reload(todo, active, drift):
     section("KROK 3: PRZEŁADOWANIE MULTIPATHD")
     if not active:
         stop("multipathd nie działa - najpierw wyjaśnij dlaczego (systemctl status multipathd)")
         return
+    if drift:
+        stop("nie proponuję przeładowania: zmieniłoby nazwy działających dysków (lista na górze)")
+        return
+    print("  Najpierw jedna maszyna, sprawdzenie, dopiero potem druga.")
     wwids = read("/etc/multipath/wwids")
     for d, _ in todo:
         if not d.dm and f"/{d.wwid}/" not in wwids:
@@ -592,7 +691,10 @@ def main():
     print(col("1", f"rhel-multipath-helper @ {os.uname().nodename} - TYLKO ODCZYT, komendy wykonujesz sam"))
     disks, dm_names = scan_disks()
     conf = Conf()
-    skip = {d.wwid for i, _ in targets for d in match(i, disks)}
+    aliases = {a for _, a in targets}
+    skip = {d.wwid for i, _ in targets for d in match(i, disks)
+            if d.name in aliases or not conf.by_wwid(d.wwid)
+            or any(e["alias"] in aliases for e in conf.by_wwid(d.wwid))}
     conv = survey(disks, conf, skip)
     if not targets:
         print("\nPodaj dyski (np. --node 1 -f dyski.txt), aby dostać propozycję komend. Pomoc: -h")
@@ -600,8 +702,12 @@ def main():
 
     section("NOWE DYSKI")
     groups, rows = {}, []
-    for ident, alias in targets:
-        state, d = classify(ident, alias, disks, dm_names, conf)
+    picked = [(i, a, *resolve(i, a, disks, conv["existing"])) for i, a in targets]
+    times = Counter(p[3].wwid for p in picked if p[3])
+    for ident, alias, err, d, note in picked:
+        if d and times[d.wwid] > 1:
+            err, note = "stop", f"kilka aliasów z listy wskazuje ten sam dysk {d.wwid}"
+        state, d = classify(ident, alias, err, d, note, dm_names, conf, conv)
         groups.setdefault(state, []).append((d, alias))
         if d:
             rows.append((alias, d))
@@ -618,9 +724,9 @@ def main():
         plan_scan()
     if "conf" in groups:
         if plan_conf(groups["conf"], conf, disks):
-            plan_reload(groups["conf"] + groups.get("reload", []), conv["active"])
+            plan_reload(groups["conf"] + groups.get("reload", []), conv["active"], conv["drift"])
     elif "reload" in groups:
-        plan_reload(groups["reload"], conv["active"])
+        plan_reload(groups["reload"], conv["active"], conv["drift"])
     if "part" in groups:
         plan_part(groups["part"], conv, args.node)
     if "probe" in groups:
