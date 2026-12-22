@@ -849,7 +849,7 @@ def main():
         if conv["use"]:
             info("istniejące dyski są używane tak: " +
                  ", ".join(f"{k} x{n}" for k, n in conv["use"].most_common()))
-        if conv["use"].get("LVM"):
+        if conv["use"].get("LVM") and not conv["labeled"]:
             info("RHEL 9: przy wspólnym LVM drugi węzeł może wymagać lvmdevices --adddev")
     elif set(groups) != {"stop"}:
         print("  Wykonaj powyższe komendy po kolei i uruchom skrypt ponownie - pokaże kolejny krok.")
